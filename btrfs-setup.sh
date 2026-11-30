@@ -136,15 +136,20 @@ udevadm settle >/dev/null 2>&1 || true
 
 # Discover the actual partition device names from the kernel instead of
 # guessing a suffix: this works for sda, nvme0n1, mmcblk0, loop0, ...
+# Use -l (list format) so lsblk does not emit tree characters (├─, └─, etc.).
 detect_partitions() {
   local base="${DISK%/*}" i
   local -a parts=()
   for (( i = 0; i < 10; i++ )); do
-    mapfile -t parts < <(lsblk -n -o NAME "$DISK" 2>/dev/null | tail -n +2)
+    # -l = list format (no tree). Strip any residual tree chars just in case.
+    mapfile -t parts < <(lsblk -n -l -o NAME "$DISK" 2>/dev/null | tail -n +2 | sed 's/^[\u251c\u2514\u2500| ]*//')
     if (( ${#parts[@]} >= 2 )); then
       BOOT="${base}/${parts[0]}"
       ROOT="${base}/${parts[1]}"
-      return 0
+      # Sanity: both must be block devices
+      if [[ -b "$BOOT" && -b "$ROOT" ]]; then
+        return 0
+      fi
     fi
     sleep 1
   done
