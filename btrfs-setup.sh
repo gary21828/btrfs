@@ -12,6 +12,10 @@
 #   BTRFS_OPTS (compress=zstd,noatime)  extra Btrfs mount options
 #   CONFIRM_WORD (YES)       confirmation token
 #   SKIP_UEFI_CHECK (0)      set to 1 to bypass the UEFI firmware check
+#
+# When run on NixOS, nixos-generate-config is invoked for DEST and the generated
+# hardware-configuration.nix gets compress=zstd,noatime added to every Btrfs
+# subvolume mount.
 
 set -Eeuo pipefail
 
@@ -179,12 +183,17 @@ btrfs subvolume list "$DEST"
 
 umount "$DEST"
 MOUNTED_PATHS=()
+# Double-check that the temporary top-level mount is really gone before
+# remounting the individual subvolumes.
+if mountpoint -q "$DEST"; then
+  die "Failed to unmount $DEST after creating the subvolumes."
+fi
 
 # --- Mounting ---------------------------------------------------------------
 printf '=== Mounting subvolumes ===\n'
 mount_subvol() {
-  local subvol="$1" target="$2" opts="subvol=${1}"
-  [[ -z "$BTRFS_OPTS" ]] || opts="${BTRFS_OPTS},subvol=${1}"
+  local subvol="$1" target="$2" opts="subvol=${subvol}"
+  [[ -z "$BTRFS_OPTS" ]] || opts="${BTRFS_OPTS},${opts}"
   mount -o "$opts" "$ROOT" "$target"
   MOUNTED_PATHS+=("$target")
 }
@@ -223,9 +232,80 @@ EOF
 }
 verify_layout
 
+# --- NixOS configuration (optional) -----------------------------------------
+# On NixOS (including the live ISO), generate the configuration for the mounted
+# target and make sure every Btrfs subvolume is mounted with compress=zstd and
+# noatime on boot. No swap partition is created; use zram
+# (zramSwap.enable = true) in configuration.nix if swap is needed.
+NIXOS_CONFIGURED=0
+if [[ -e /etc/NIXOS ]]; then
+  printf '=== Generating NixOS configuration ===\n'
+  command -v nixos-generate-config >/dev/null 2>&1 \
+    || die "nixos-generate-config not found, but this system looks like NixOS."
+
+  # The script already requires root, so sudo is only a fallback.
+  if [[ $EUID -eq 0 ]]; then
+    nixos-generate-config --root "$DEST"
+  else
+    sudo nixos-generate-config --root "$DEST"
+  fi
+
+  hw_config="$DEST/etc/nixos/hardware-configuration.nix"
+  if [[ -f "$hw_config" ]]; then
+    printf 'Adding compress=zstd and noatime to Btrfs mounts in %s\n' "$hw_config"
+    hw_tmp="$(mktemp "${hw_config}.XXXXXX")"
+    if ! awk '
+      function addopt(line, opt) {
+        if (index(line, "\"" opt "\"")) return line
+        sub(/[[:space:]]*\]/, " \"" opt "\" ]", line)
+        return line
+      }
+      /^[[:space:]]*fileSystems\./ { inblock = 1; is_btrfs = 0 }
+      inblock && /fsType[[:space:]]*=[[:space:]]*"btrfs"/ { is_btrfs = 1 }
+      inblock && is_btrfs && /options[[:space:]]*=/ {
+        line = addopt($0, "compress=zstd")
+        line = addopt(line, "noatime")
+        print line
+        next
+      }
+      inblock && /^[[:space:]]*};[[:space:]]*$/ { inblock = 0; is_btrfs = 0 }
+      { print }
+    ' "$hw_config" > "$hw_tmp"; then
+      rm -f -- "$hw_tmp"
+      die "Failed to update $hw_config."
+    fi
+    mv -- "$hw_tmp" "$hw_config"
+
+    # Verify that every Btrfs fileSystems entry carries both options.
+    if ! awk '
+      /^[[:space:]]*fileSystems\./ { inblock = 1; is_btrfs = 0; saw_opts = 0; ok = 0 }
+      inblock && /fsType[[:space:]]*=[[:space:]]*"btrfs"/ { is_btrfs = 1 }
+      inblock && is_btrfs && /options[[:space:]]*=/ {
+        saw_opts = 1
+        if ($0 ~ /"compress=zstd"/ && $0 ~ /"noatime"/) ok = 1
+      }
+      inblock && /^[[:space:]]*};[[:space:]]*$/ {
+        if (is_btrfs && (!saw_opts || !ok)) missing++
+        inblock = 0; is_btrfs = 0
+      }
+      END { exit (missing ? 1 : 0) }
+    ' "$hw_config"; then
+      die "Verification failed: not every Btrfs mount has compress=zstd,noatime."
+    fi
+    NIXOS_CONFIGURED=1
+  else
+    printf 'Warning: %s was not created; skipping mount option update.\n' \
+      "$hw_config" >&2
+  fi
+fi
+
 printf '=== Final layout ===\n'
 findmnt -R "$DEST"
 
 printf '\n'
 printf 'Done. The filesystems are mounted under %s.\n' "$DEST"
-printf 'You can now continue with your installer (e.g. nixos-generate-config --root %s).\n' "$DEST"
+if [[ "$NIXOS_CONFIGURED" -eq 1 ]]; then
+  printf 'NixOS configuration generated under %s/etc/nixos.\n' "$DEST"
+else
+  printf 'You can now continue with your installer (e.g. nixos-generate-config --root %s).\n' "$DEST"
+fi
