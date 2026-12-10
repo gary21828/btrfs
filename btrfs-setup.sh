@@ -1,317 +1,252 @@
 #!/usr/bin/env bash
-# btrfs-setup.sh
-# Automates the partitioning + subvolume + mount steps for a Btrfs install.
-# WARNING: This will completely erase the selected disk.
-#
-# Configurable through environment variables (defaults in parentheses):
-#   DEST (/mnt)              staging mount point
-#   EFI_START (1MiB)         start of the EFI partition
-#   EFI_END (1025MiB)        end of the EFI partition / start of Btrfs
-#   EFI_LABEL (BOOT)         FAT32 volume label
-#   BTRFS_LABEL (nixos)      Btrfs filesystem label
-#   BTRFS_OPTS (compress=zstd,noatime)  extra Btrfs mount options
-#   CONFIRM_WORD (YES)       confirmation token
-#   SKIP_UEFI_CHECK (0)      set to 1 to bypass the UEFI firmware check
-#
-# When run on NixOS, nixos-generate-config is invoked for DEST and the generated
-# hardware-configuration.nix gets compress=zstd,noatime added to every Btrfs
-# subvolume mount.
-
+# Prepare a whole disk for a UEFI NixOS install. The selected disk is erased.
+# Usage: sudo bash btrfs-setup.sh /dev/disk/by-id/<disk>
+# Environment overrides (defaults): DEST=/mnt, EFI_START=1MiB, EFI_END=1025MiB,
+# EFI_LABEL=BOOT, BTRFS_LABEL=nixos, BTRFS_OPTS=compress=zstd,noatime,
+# CONFIRM_WORD=YES, SKIP_UEFI_CHECK=0. EFI boundaries are integer MiB offsets.
+# An empty BTRFS_OPTS uses filesystem defaults. No swap partition is created.
 set -Eeuo pipefail
+export LC_ALL=C
 
-# --- Error handling ---------------------------------------------------------
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
-on_error() {
-  local status=$?
-  printf '\nERROR: command failed (exit %d) at line %s: %s\n' \
-    "$status" "$1" "$BASH_COMMAND" >&2
-  exit "$status"
-}
-trap 'on_error "$LINENO"' ERR
-
-MOUNTED_PATHS=()
-rollback() {
-  (( ${#MOUNTED_PATHS[@]} )) || return 0
-  printf '\nCleaning up partial mounts...\n' >&2
-  local i
-  for (( i = ${#MOUNTED_PATHS[@]} - 1; i >= 0; i-- )); do
-    umount "${MOUNTED_PATHS[i]}" >/dev/null 2>&1 || true
+mounted=()
+destructive=0
+config_tmp=
+cleanup() {
+  local status=$? idx
+  if (( status == 0 )); then return; fi
+  if [[ -n $config_tmp ]]; then rm -f -- "$config_tmp" || true; fi
+  for (( idx=${#mounted[@]} - 1; idx >= 0; idx-- )); do
+    umount -- "${mounted[idx]}" ||
+      printf 'Could not unmount %s. Check it manually.\n' "${mounted[idx]}" >&2
   done
-  MOUNTED_PATHS=()
-}
-
-on_exit() {
-  local status=$?
-  if (( status != 0 )) && (( ${#MOUNTED_PATHS[@]} )); then
-    rollback
-    printf 'Partial mounts were cleaned up. The target disk may already have been repartitioned or formatted.\n' >&2
+  if (( destructive )); then
+    printf 'Setup failed after disk changes began. The previous layout may be gone.\n' >&2
   fi
 }
-trap on_exit EXIT
-trap 'printf "\nInterrupted by user.\n" >&2; exit 130' INT
-trap 'printf "\nTerminated.\n" >&2; exit 143' TERM
+trap cleanup EXIT
+trap 'printf "Command failed at line %s (exit %s).\n" "$LINENO" "$?" >&2' ERR
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# --- Configuration ----------------------------------------------------------
-DEST="${DEST:-/mnt}"
-EFI_START="${EFI_START:-1MiB}"
-EFI_END="${EFI_END:-1025MiB}"
-EFI_LABEL="${EFI_LABEL:-BOOT}"
-BTRFS_LABEL="${BTRFS_LABEL:-nixos}"
-BTRFS_OPTS="${BTRFS_OPTS:-compress=zstd,noatime}"
-CONFIRM_WORD="${CONFIRM_WORD:-YES}"
-SKIP_UEFI_CHECK="${SKIP_UEFI_CHECK:-0}"
+usage() { printf 'Usage: %s /dev/disk\n' "${0##*/}"; }
+if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
+[[ $# == 1 ]] || { usage >&2; exit 1; }
+(( EUID == 0 )) || die 'Run this script as root.'
+[[ ${SKIP_UEFI_CHECK:-0} == 1 || -d /sys/firmware/efi ]] ||
+  die 'Boot the installer in UEFI mode or explicitly set SKIP_UEFI_CHECK=1.'
 
-if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
-  die "Bash 4.4 or newer is required."
-fi
-[[ "$DEST" == /* ]] || die "DEST must be an absolute path."
-[[ "$DEST" != "/" ]] || die "DEST must not be / (would mount over the running system)."
-[[ "$BTRFS_OPTS" != *"subvol="* ]] || die "BTRFS_OPTS must not contain 'subvol=' (it is added automatically)."
+DEST=${DEST:-/mnt}
+EFI_START=${EFI_START:-1MiB}
+EFI_END=${EFI_END:-1025MiB}
+EFI_LABEL=${EFI_LABEL:-BOOT}
+BTRFS_LABEL=${BTRFS_LABEL:-nixos}
+BTRFS_OPTS=${BTRFS_OPTS-compress=zstd,noatime}
+CONFIRM_WORD=${CONFIRM_WORD:-YES}
 
-# DEST must not exist, or must be an empty directory (and not a mount point).
-if [[ -e "$DEST" ]]; then
-  [[ -d "$DEST" ]] || die "DEST exists but is not a directory: $DEST"
-  if mountpoint -q "$DEST" 2>/dev/null; then
-    die "DEST is already a mount point: $DEST"
-  fi
-  if [[ -n "$(find "$DEST" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
-    die "DEST is not empty: $DEST"
-  fi
-fi
-
-# --- Preflight checks -------------------------------------------------------
-[[ $EUID -eq 0 ]] || die "This script must be run as root."
-
-if [[ "$SKIP_UEFI_CHECK" != 1 && ! -d /sys/firmware/efi ]]; then
-  die "Not booted in UEFI mode (set SKIP_UEFI_CHECK=1 to override)."
-fi
-
-if [[ $# -ne 1 ]]; then
-  printf 'Usage: %s /dev/disk\n' "$0" >&2
-  printf 'Example: %s /dev/nvme0n1\n' "$0" >&2
-  printf 'Example: %s /dev/sda\n' "$0" >&2
-  exit 1
-fi
-
-# Resolve symlinks (e.g. /dev/disk/by-id/...) to the underlying block device.
-DISK="$(readlink -f -- "$1")"
-[[ -b "$DISK" ]] || die "$DISK is not a block device."
-
-# Never touch a partition or a disk whose partitions are in use.
-[[ ! -e "/sys/class/block/${DISK##*/}/partition" ]] || die "$DISK is a partition, not a whole disk."
-if [[ -n "$(lsblk -n -o MOUNTPOINT "$DISK" | tr -d '[:space:]')" ]]; then
-  die "$DISK (or one of its partitions) is mounted or in use. Unmount it first."
-fi
-
-REQUIRED_CMDS=(parted mkfs.fat mkfs.btrfs btrfs mount umount lsblk findmnt readlink tr)
-missing=""
-for cmd in "${REQUIRED_CMDS[@]}"; do
-  command -v "$cmd" >/dev/null 2>&1 || missing+="$cmd "
+subvols=(@root @home @nix @log)
+paths=(/ /home /nix /var/log)
+options=()
+commands=(realpath find mountpoint lsblk blockdev flock sfdisk blkid
+          mkfs.fat mkfs.btrfs btrfs mkdir mount umount findmnt sleep)
+if [[ -e /etc/NIXOS ]]; then commands+=(nixos-generate-config awk mktemp chmod mv rm); fi
+missing=()
+for cmd in "${commands[@]}"; do
+  command -v "$cmd" >/dev/null || missing+=("$cmd")
 done
-[[ -z "$missing" ]] || die "Missing required command(s): ${missing% }"
+(( ${#missing[@]} == 0 )) || die "Missing required commands: ${missing[*]}"
 
-# --- Confirmation -----------------------------------------------------------
-printf '=== WARNING ===\n'
-printf 'This will COMPLETELY ERASE %s and create a new GPT layout:\n' "$DISK"
-printf '  - EFI (FAT32) %s..%s → %s/boot\n' "$EFI_START" "$EFI_END" "$DEST"
-printf '  - Rest of disk Btrfs with subvolumes:\n'
-printf '      @root → /\n'
-printf '      @home → /home\n'
-printf '      @nix  → /nix\n'
-printf '      @log  → /var/log\n'
-printf '\n'
-lsblk -o NAME,SIZE,TYPE,FSTYPE,MODEL "$DISK" || true
-printf '\n'
-confirm=""
-read -rp "Type $CONFIRM_WORD to continue: " confirm || die "No confirmation received."
-[[ "$confirm" == "$CONFIRM_WORD" ]] || { printf 'Aborted.\n'; exit 1; }
+[[ $DEST == /* ]] || die 'DEST must be an absolute path.'
+DEST=$(realpath -m -- "$DEST")
+[[ $DEST != / ]] || die 'DEST resolves to /.'
+if [[ -e /etc/NIXOS && ! $DEST =~ ^/[A-Za-z0-9_./+-]+$ ]]; then
+  die 'Use a DEST path without spaces or shell metacharacters with nixos-generate-config.'
+fi
+check_destination() {
+  local entry status=0
+  [[ -e $DEST ]] || return 0
+  [[ -d $DEST ]] || die "DEST is not a directory: $DEST"
+  mountpoint -q -- "$DEST" || status=$?
+  [[ $status == 32 ]] || die "DEST is mounted or could not be checked: $DEST"
+  entry=$(find "$DEST" -mindepth 1 -maxdepth 1 -printf x -quit)
+  [[ -z $entry ]] || die "DEST is not empty: $DEST"
+}
 
-# --- Partitioning -----------------------------------------------------------
-# A single --script invocation avoids parted's interactive "destroy label?"
-# prompt, which otherwise hangs or fails on a re-run with an existing label.
-printf '=== Creating GPT partition table ===\n'
-parted --script "$DISK" -- \
-  mklabel gpt \
-  mkpart ESP fat32 "$EFI_START" "$EFI_END" \
-  set 1 esp on \
-  mkpart primary "$EFI_END" 100%
-udevadm settle >/dev/null 2>&1 || true
-
-# Discover the actual partition device names from the kernel instead of
-# guessing a suffix: this works for sda, nvme0n1, mmcblk0, loop0, ...
-# Use -l (list format) so lsblk does not emit tree characters (├─, └─, etc.).
-detect_partitions() {
-  local base="${DISK%/*}" i
-  local -a parts=()
-  for (( i = 0; i < 10; i++ )); do
-    # -l = list format (no tree). Strip any residual tree chars just in case.
-    mapfile -t parts < <(lsblk -n -l -o NAME "$DISK" 2>/dev/null | tail -n +2 | sed 's/^[\u251c\u2514\u2500| ]*//')
-    if (( ${#parts[@]} >= 2 )); then
-      BOOT="${base}/${parts[0]}"
-      ROOT="${base}/${parts[1]}"
-      # Sanity: both must be block devices
-      if [[ -b "$BOOT" && -b "$ROOT" ]]; then
-        return 0
-      fi
-    fi
-    sleep 1
+if [[ -n $BTRFS_OPTS ]]; then
+  option_pattern='^[A-Za-z0-9_.:/=+-]+(,[A-Za-z0-9_.:/=+-]+)*$'
+  [[ $BTRFS_OPTS =~ $option_pattern ]] || die 'Invalid BTRFS_OPTS list.'
+  IFS=, read -r -a options <<< "$BTRFS_OPTS"
+  for option in "${options[@]}"; do
+    case ${option%%=*} in
+      subvol|subvolid|device|ro|bind|rbind|move|remount|loop|offset|sizelimit)
+        die "BTRFS_OPTS cannot include $option." ;;
+    esac
   done
-  die "Could not detect the new partitions on $DISK (kernel did not re-read the table)."
-}
-detect_partitions
-
-# --- Formatting -------------------------------------------------------------
-printf '=== Formatting ===\n'
-mkfs.fat -F 32 -n "$EFI_LABEL" "$BOOT"
-mkfs.btrfs -f -L "$BTRFS_LABEL" "$ROOT"
-
-# --- Subvolumes -------------------------------------------------------------
-printf '=== Creating Btrfs subvolumes ===\n'
-# Mount the top-level subvolume (no subvol=) so we can create the named ones.
-# On a freshly formatted Btrfs only the top-level (subvolid 5) exists.
-top_opts="${BTRFS_OPTS:-defaults}"
-mkdir -p "$DEST"
-mount -o "$top_opts" "$ROOT" "$DEST"
-MOUNTED_PATHS+=("$DEST")
-
-btrfs subvolume create "$DEST/@root"
-btrfs subvolume create "$DEST/@home"
-btrfs subvolume create "$DEST/@nix"
-btrfs subvolume create "$DEST/@log"
-btrfs subvolume list "$DEST"
-
-umount "$DEST"
-MOUNTED_PATHS=()
-# Double-check that the temporary top-level mount is really gone before
-# remounting the individual subvolumes.
-if mountpoint -q "$DEST"; then
-  die "Failed to unmount $DEST after creating the subvolumes."
 fi
 
-# --- Mounting ---------------------------------------------------------------
-printf '=== Mounting subvolumes ===\n'
-mount_subvol() {
-  # Declare each variable in its own 'local' statement. With 'set -u', bash
-  # expands the right-hand sides of a 'local' declaration before performing
-  # its assignments, so referring to ${subvol} in the same 'local' statement
-  # that declares it raises "unbound variable".
-  local subvol="$1"
-  local target="$2"
-  local opts="subvol=${subvol}"
-  [[ -z "$BTRFS_OPTS" ]] || opts="${BTRFS_OPTS},${opts}"
-  mount -o "$opts" "$ROOT" "$target"
-  MOUNTED_PATHS+=("$target")
-}
+fat_label_pattern='^[[:print:]]{1,11}$'
+[[ $EFI_LABEL =~ $fat_label_pattern && $EFI_LABEL != ' '* ]] ||
+  die 'EFI_LABEL must be a valid FAT label of up to 11 ASCII bytes.'
+case $EFI_LABEL in
+  *['"*+.,/:;<=>?[]\|']*) die 'EFI_LABEL contains a character forbidden by FAT.' ;;
+esac
+[[ ${#BTRFS_LABEL} -le 255 && $BTRFS_LABEL != */* && $BTRFS_LABEL != *[[:cntrl:]]* ]] ||
+  die 'BTRFS_LABEL must be at most 255 bytes and contain no slash or control character.'
 
-# Now that the subvolumes exist, mount @root as the root of DEST.
-root_opts="subvol=@root"
-[[ -z "$BTRFS_OPTS" ]] || root_opts="${BTRFS_OPTS},subvol=@root"
-mount -o "$root_opts" "$ROOT" "$DEST"
-MOUNTED_PATHS+=("$DEST")
-mkdir -p "$DEST"/{home,nix,boot,var/log}
+DISK=$(realpath -e -- "$1")
+[[ -b $DISK ]] || die "Not a block device: $DISK"
+disk_info=$(lsblk -dnro KNAME,TYPE -- "$DISK")
+read -r disk_name disk_type <<< "$disk_info"
+[[ $disk_type == disk || $disk_type == loop ]] || die "Select a whole disk: $DISK"
+disk_sys=$(realpath -e -- "/sys/class/block/$disk_name")
+disk_sequence=
+if [[ -r $disk_sys/diskseq ]]; then disk_sequence=$(<"$disk_sys/diskseq"); fi
 
-mount_subvol @home "$DEST/home"
-mount_subvol @nix "$DEST/nix"
-mount_subvol @log "$DEST/var/log"
-mount "$BOOT" "$DEST/boot"
-MOUNTED_PATHS+=("$DEST/boot")
-
-# --- Verify the final layout ------------------------------------------------
-verify_layout() {
-  local subvol target opts source
-  while IFS='|' read -r subvol target; do
-    [[ -n "$subvol" ]] || continue
-    opts="$(findmnt -n -o OPTIONS -T "$target")"
-    # Kernels may render the option as 'subvol=@root' or 'subvol=/@root'.
-    if [[ "$opts" != *"subvol=${subvol}"* && "$opts" != *"subvol=/${subvol}"* ]]; then
-      die "Verification failed: $target is not using subvol=${subvol}."
-    fi
-  done <<EOF
-@root|$DEST
-@home|$DEST/home
-@nix|$DEST/nix
-@log|$DEST/var/log
-EOF
-  source="$(findmnt -n -o SOURCE -T "$DEST/boot")"
-  [[ "$source" == "$BOOT" ]] || die "Verification failed: $DEST/boot is not mounted from $BOOT."
-}
-verify_layout
-
-# --- NixOS configuration (optional) -----------------------------------------
-# On NixOS (including the live ISO), generate the configuration for the mounted
-# target and make sure every Btrfs subvolume is mounted with compress=zstd and
-# noatime on boot. No swap partition is created; use zram
-# (zramSwap.enable = true) in configuration.nix if swap is needed.
-NIXOS_CONFIGURED=0
-if [[ -e /etc/NIXOS ]]; then
-  printf '=== Generating NixOS configuration ===\n'
-  command -v nixos-generate-config >/dev/null 2>&1 \
-    || die "nixos-generate-config not found, but this system looks like NixOS."
-
-  # The script already requires root, so sudo is only a fallback.
-  if [[ $EUID -eq 0 ]]; then
-    nixos-generate-config --root "$DEST"
-  else
-    sudo nixos-generate-config --root "$DEST"
+check_disk() {
+  local used node holder fs
+  [[ -b $DISK && -d $disk_sys ]] || die "Disk disappeared: $DISK"
+  [[ $(lsblk -dnro KNAME,TYPE -- "$DISK") == "$disk_info" ]] ||
+    die "Disk identity changed: $DISK"
+  if [[ -n $disk_sequence ]]; then
+    [[ $(<"$disk_sys/diskseq") == "$disk_sequence" ]] || die "Disk was replaced: $DISK"
   fi
+  [[ $(blockdev --getro "$DISK") == 0 ]] || die "Disk is read-only: $DISK"
+  used=$(lsblk -nr -o MOUNTPOINTS -- "$DISK")
+  [[ -z ${used//[[:space:]]/} ]] || die "Disk or a child is mounted or used as swap: $DISK"
+  for node in "$disk_sys" "$disk_sys"/*; do
+    [[ $node == "$disk_sys" || -f $node/partition ]] || continue
+    for holder in "$node"/holders/*; do
+      [[ ! -e $holder ]] || die "${node##*/} is in use by ${holder##*/}."
+    done
+    for fs in /sys/fs/btrfs/*; do
+      [[ ! -e $fs/devices/${node##*/} ]] ||
+        die "${node##*/} belongs to an active Btrfs filesystem."
+    done
+  done
+}
 
-  hw_config="$DEST/etc/nixos/hardware-configuration.nix"
-  if [[ -f "$hw_config" ]]; then
-    printf 'Adding compress=zstd and noatime to Btrfs mounts in %s\n' "$hw_config"
-    hw_tmp="$(mktemp "${hw_config}.XXXXXX")"
-    if ! awk '
-      function addopt(line, opt) {
-        if (index(line, "\"" opt "\"")) return line
-        sub(/[[:space:]]*\]/, " \"" opt "\" ]", line)
-        return line
-      }
-      /^[[:space:]]*fileSystems\./ { inblock = 1; is_btrfs = 0 }
-      inblock && /fsType[[:space:]]*=[[:space:]]*"btrfs"/ { is_btrfs = 1 }
-      inblock && is_btrfs && /options[[:space:]]*=/ {
-        line = addopt($0, "compress=zstd")
-        line = addopt(line, "noatime")
-        print line
-        next
-      }
-      inblock && /^[[:space:]]*};[[:space:]]*$/ { inblock = 0; is_btrfs = 0 }
-      { print }
-    ' "$hw_config" > "$hw_tmp"; then
-      rm -f -- "$hw_tmp"
-      die "Failed to update $hw_config."
-    fi
-    mv -- "$hw_tmp" "$hw_config"
+# Serialize invocations while leaving the device lock available to sfdisk and udev.
+exec {setup_lock}>/run/btrfs-setup.lock
+flock -n "$setup_lock" || die 'Another btrfs-setup instance is running.'
+check_destination
+check_disk
 
-    # Verify that every Btrfs fileSystems entry carries both options.
-    if ! awk '
-      /^[[:space:]]*fileSystems\./ { inblock = 1; is_btrfs = 0; saw_opts = 0; ok = 0 }
-      inblock && /fsType[[:space:]]*=[[:space:]]*"btrfs"/ { is_btrfs = 1 }
-      inblock && is_btrfs && /options[[:space:]]*=/ {
-        saw_opts = 1
-        if ($0 ~ /"compress=zstd"/ && $0 ~ /"noatime"/) ok = 1
-      }
-      inblock && /^[[:space:]]*};[[:space:]]*$/ {
-        if (is_btrfs && (!saw_opts || !ok)) missing++
-        inblock = 0; is_btrfs = 0
-      }
-      END { exit (missing ? 1 : 0) }
-    ' "$hw_config"; then
-      die "Verification failed: not every Btrfs mount has compress=zstd,noatime."
-    fi
-    NIXOS_CONFIGURED=1
-  else
-    printf 'Warning: %s was not created; skipping mount option update.\n' \
-      "$hw_config" >&2
+mib_pattern='^([0-9]{1,12})MiB$'
+[[ $EFI_START =~ $mib_pattern ]] || die 'EFI_START must be an integer MiB offset.'
+start_mib=$(( 10#${BASH_REMATCH[1]} ))
+[[ $EFI_END =~ $mib_pattern ]] || die 'EFI_END must be an integer MiB offset.'
+end_mib=$(( 10#${BASH_REMATCH[1]} ))
+sector_size=$(blockdev --getss "$DISK")
+disk_bytes=$(blockdev --getsize64 "$DISK")
+(( start_mib >= 1 && end_mib > start_mib && end_mib * 1048576 < disk_bytes )) ||
+  die 'EFI boundaries are outside the usable disk range.'
+start_sector=$(( start_mib * 1048576 / sector_size ))
+efi_sectors=$(( (end_mib - start_mib) * 1048576 / sector_size ))
+(( efi_sectors >= 67000 )) || die 'The EFI partition is too small for FAT32.'
+(( disk_bytes - end_mib * 1048576 >= 129 * 1048576 )) ||
+  die 'Leave at least 129 MiB after the EFI partition for Btrfs and the backup GPT.'
+
+read -r boot_partuuid </proc/sys/kernel/random/uuid
+read -r root_partuuid </proc/sys/kernel/random/uuid
+layout=$(printf 'label: gpt\nunit: sectors\nstart=%s, size=%s, type=uefi, uuid=%s, name="ESP"\nstart=%s, type=linux, uuid=%s, name="nixos"\n' \
+  "$start_sector" "$efi_sectors" "$boot_partuuid" "$(( start_sector + efi_sectors ))" "$root_partuuid")
+sfdisk --no-act --wipe always --wipe-partitions always -- "$DISK" <<< "$layout" >/dev/null
+
+lsblk -o NAME,SIZE,TYPE,FSTYPE,MODEL -- "$DISK"
+printf '\nThis will ERASE %s. EFI (%s to %s) will be mounted at %s/boot.\n' \
+  "$DISK" "$EFI_START" "$EFI_END" "$DEST"
+printf 'Btrfs mounts: /, /home, /nix, /var/log.\n'
+IFS= read -r -p "Type $CONFIRM_WORD to continue: " confirm || die 'No confirmation received.'
+[[ $confirm == "$CONFIRM_WORD" ]] || die 'Aborted.'
+
+check_destination
+check_disk
+destructive=1
+sfdisk --lock=yes --wipe always --wipe-partitions always -- "$DISK" <<< "$layout"
+
+# Match each direct child by kernel partition number and its freshly written GPT UUID.
+for (( attempt=0; attempt<15; attempt++ )); do
+  BOOT=''
+  ROOT=''
+  for part in "$disk_sys"/*/partition; do
+    [[ -f $part ]] || continue
+    part_name=${part%/partition}
+    dev=/dev/${part_name##*/}
+    [[ -b $dev ]] || continue
+    partuuid=$(blkid -p -s PART_ENTRY_UUID -o value -- "$dev") || continue
+    case "$(<"$part"):$partuuid" in
+      "1:$boot_partuuid") BOOT=$dev ;;
+      "2:$root_partuuid") ROOT=$dev ;;
+    esac
+  done
+  [[ -n $BOOT && -n $ROOT ]] && break
+  sleep 1
+done
+[[ -n $BOOT && -n $ROOT ]] || die 'The kernel did not expose both new GPT partitions.'
+check_disk
+
+mkfs.fat -F 32 -n "$EFI_LABEL" -- "$BOOT"
+mkfs.btrfs -L "$BTRFS_LABEL" -- "$ROOT"
+mkdir -p -- "$DEST"
+mount -t btrfs -o subvolid=5 -- "$ROOT" "$DEST"
+mounted+=("$DEST")
+for subvol in "${subvols[@]}"; do btrfs subvolume create "$DEST/$subvol"; done
+umount -- "$DEST"
+mounted=()
+
+for idx in "${!subvols[@]}"; do
+  target=$DEST${paths[idx]%/}
+  mkdir -p -- "$target"
+  mount -t btrfs -o "${BTRFS_OPTS:+$BTRFS_OPTS,}subvol=${subvols[idx]}" -- "$ROOT" "$target"
+  mounted+=("$target")
+  actual=$(findmnt -rn -M "$target" -S "$ROOT" -t btrfs -o FSROOT)
+  [[ $actual == "/${subvols[idx]}" ]] || die "Unexpected Btrfs subvolume at $target: $actual"
+done
+mkdir -p -- "$DEST/boot"
+mount -t vfat -o umask=0077 -- "$BOOT" "$DEST/boot"
+mounted+=("$DEST/boot")
+findmnt -rn -M "$DEST/boot" -S "$BOOT" -t vfat >/dev/null
+
+nixos_config() {
+  local dir=$DEST/etc/nixos root_uuid boot_uuid idx option
+  root_uuid=$(blkid -p -s UUID -o value -- "$ROOT")
+  boot_uuid=$(blkid -p -s UUID -o value -- "$BOOT")
+  [[ $root_uuid =~ ^[[:xdigit:]-]+$ && $boot_uuid =~ ^[[:xdigit:]-]+$ ]] ||
+    die 'Could not read the filesystem UUIDs.'
+  nixos-generate-config --no-filesystems --root "$DEST" --dir "$dir"
+
+  {
+    printf '{\n'
+    for idx in "${!subvols[@]}"; do
+      printf '  fileSystems."%s" = {\n    device = "/dev/disk/by-uuid/%s";\n    fsType = "btrfs";\n' \
+        "${paths[idx]}" "$root_uuid"
+      printf '    options = [ "subvol=%s"' "${subvols[idx]}"
+      for option in "${options[@]}"; do printf ' "%s"' "$option"; done
+      printf ' ];\n  };\n'
+    done
+    printf '  fileSystems."/boot" = {\n    device = "/dev/disk/by-uuid/%s";\n' "$boot_uuid"
+    printf '    fsType = "vfat";\n    options = [ "umask=0077" ];\n  };\n}\n'
+  } > "$dir/filesystem-layout.nix"
+
+  config_tmp=$(mktemp "$dir/configuration.nix.XXXXXX")
+  if ! awk '
+    { print }
+    /^[[:space:]]*\.\/hardware-configuration\.nix[[:space:]]*$/ {
+      match($0, /^[[:space:]]*/)
+      print substr($0, 1, RLENGTH) "./filesystem-layout.nix"
+      count++
+    }
+    END { if (count != 1) exit 1 }
+  ' "$dir/configuration.nix" > "$config_tmp"; then
+    die "Could not add the filesystem module to $dir/configuration.nix."
   fi
-fi
+  chmod --reference="$dir/configuration.nix" "$config_tmp"
+  mv -- "$config_tmp" "$dir/configuration.nix"
+  config_tmp=
+  printf 'NixOS configuration generated under %s.\n' "$dir"
+}
 
-printf '=== Final layout ===\n'
-findmnt -R "$DEST"
-
-printf '\n'
-printf 'Done. The filesystems are mounted under %s.\n' "$DEST"
-if [[ "$NIXOS_CONFIGURED" -eq 1 ]]; then
-  printf 'NixOS configuration generated under %s/etc/nixos.\n' "$DEST"
-else
-  printf 'You can now continue with your installer (e.g. nixos-generate-config --root %s).\n' "$DEST"
-fi
+if [[ -e /etc/NIXOS ]]; then nixos_config; fi
+findmnt -R -- "$DEST"
+printf 'Filesystems are mounted under %s.\n' "$DEST"
