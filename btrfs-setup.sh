@@ -192,7 +192,13 @@ fi
 # --- Mounting ---------------------------------------------------------------
 printf '=== Mounting subvolumes ===\n'
 mount_subvol() {
-  local subvol="$1" target="$2" opts="subvol=${subvol}"
+  # Declare each variable in its own 'local' statement. With 'set -u', bash
+  # expands the right-hand sides of a 'local' declaration before performing
+  # its assignments, so referring to ${subvol} in the same 'local' statement
+  # that declares it raises "unbound variable".
+  local subvol="$1"
+  local target="$2"
+  local opts="subvol=${subvol}"
   [[ -z "$BTRFS_OPTS" ]] || opts="${BTRFS_OPTS},${opts}"
   mount -o "$opts" "$ROOT" "$target"
   MOUNTED_PATHS+=("$target")
